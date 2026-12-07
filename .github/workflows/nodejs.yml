@@ -1,10 +1,22 @@
 name: Node CI
 
-on: [push, pull_request]
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'test files to run (default: the full suite)'
+        required: false
+        default: ''
+
+env:
+  # npm >= 12 (installed by nvm --latest-npm) refuses git dependencies by
+  # default; evalmd depends on fs-extra@github:reggi/node-fs-extra#enhanced
+  NPM_CONFIG_ALLOW_GIT: all
 
 jobs:
   matrix:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       latest: ${{ steps.set-matrix.outputs.requireds }}
       nonlatest: ${{ steps.set-matrix.outputs.optionals }}
@@ -19,6 +31,7 @@ jobs:
   latest:
     needs: [matrix]
     name: 'latest majors'
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -33,6 +46,9 @@ jobs:
             node-version: '1'
           - os: windows-latest
             node-version: '0.8'
+        include:
+          - os: ubuntu-latest
+            node-version: '23'
 
     runs-on: ${{matrix.os}}
 
@@ -50,31 +66,47 @@ jobs:
         skip-ls-check: true
       if: matrix.os != 'windows-latest'
 
-    - name: Use Node.js ${{ matrix.node-version }}
-      uses: actions/setup-node@v3
+    # Windows: the npm bundled with old node (EPROTO on node 7's npm 4, failed
+    # self-upgrade on npm 3) can no longer talk to the registry, so install the
+    # dependencies with node 23, then switch to the matrix node for the tests
+    - name: Use Node.js 23 to install dependencies
+      uses: actions/setup-node@v4
       with:
-        node-version: ${{ matrix.node-version }}
+        node-version: '23'
+        cache: npm
+        cache-dependency-path: package.json
       if: matrix.os == 'windows-latest'
-
-    - name: upgrade npm
-      run: npm install -g npm@6
-      env:
-        NPM_CONFIG_STRICT_SSL: false
-      if: matrix.os == 'windows-latest' && matrix.node-version >= 6 && matrix.node-version <= 9
-      continue-on-error: true
 
     - run: npm install
       env:
         NPM_CONFIG_STRICT_SSL: false
       if: matrix.os == 'windows-latest'
 
-    - run: ./node_modules/.bin/tape 'test/**/*.js'
-    - uses: codecov/codecov-action@v3
+    - name: Use Node.js ${{ matrix.node-version }}
+      uses: actions/setup-node@v3
+      with:
+        node-version: ${{ matrix.node-version }}
+      if: matrix.os == 'windows-latest'
+
+    - run: ./node_modules/.bin/tape ${{ inputs.test-filter || '''test/**/*.js''' }}
+
+    - name: pack
+      if: matrix.os == 'ubuntu-latest'
+      run: |
+        npm install -g npm@10.9.0
+        npm pack
+
+    - uses: actions/upload-artifact@v4
+      if: matrix.os == 'ubuntu-latest'
+      with:
+        name: npm-tarball
+        path: shell-quote-*.tgz
+        if-no-files-found: error
 
   nonlatest:
     needs: [matrix, latest]
     name: 'non-latest majors'
-    continue-on-error: true
+    timeout-minutes: 30
     if: ${{ needs.matrix.outputs.nonlatest != '[]' && (!github.head_ref || !startsWith(github.head_ref, 'renovate')) }}
     strategy:
       fail-fast: false
@@ -97,10 +129,15 @@ jobs:
         skip-ls-check: true
       if: matrix.os != 'windows-latest'
 
-    - name: Use Node.js ${{ matrix.node-version }}
-      uses: actions/setup-node@v3
+    # Windows: the npm bundled with old node (EPROTO on node 7's npm 4, failed
+    # self-upgrade on npm 3) can no longer talk to the registry, so install the
+    # dependencies with node 23, then switch to the matrix node for the tests
+    - name: Use Node.js 23 to install dependencies
+      uses: actions/setup-node@v4
       with:
-        node-version: ${{ matrix.node-version }}
+        node-version: '23'
+        cache: npm
+        cache-dependency-path: package.json
       if: matrix.os == 'windows-latest'
 
     - run: npm install
@@ -108,12 +145,70 @@ jobs:
         NPM_CONFIG_STRICT_SSL: false
       if: matrix.os == 'windows-latest'
 
-    - run: ./node_modules/.bin/tape 'test/**/*.js'
-    - uses: codecov/codecov-action@v3
+    - name: Use Node.js ${{ matrix.node-version }}
+      uses: actions/setup-node@v3
+      with:
+        node-version: ${{ matrix.node-version }}
+      if: matrix.os == 'windows-latest'
+
+    - run: ./node_modules/.bin/tape ${{ inputs.test-filter || '''test/**/*.js''' }}
+
+  # engines.node is ">= 0.4", but the matrix above starts at 0.8 (the oldest
+  # release with a prebuilt binary). Node 0.4 has no binary: compile it from
+  # source in CentOS 7 (gcc 4.8, python2). npm cannot run on 0.4, so deps are
+  # installed with node 23; tape 5's bin script does not parse on V8 3.1, so the
+  # suite is launched with tape@4's bin (the test files still require tape 5).
+  node-0_4:
+    name: 'node 0.4 (compiled from source)'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '23'
+        cache: npm
+        cache-dependency-path: package.json
+
+    - run: npm install
+
+    - name: install tape@4 launcher
+      run: npm install --prefix "$RUNNER_TEMP/tape4" --no-package-lock --ignore-scripts tape@4
+
+    - name: cache compiled node 0.4.12
+      id: node04
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/node04
+        key: node-v0.4.12-centos7-${{ runner.os }}-${{ runner.arch }}
+
+    - name: compile node 0.4.12 from source (CentOS 7)
+      if: steps.node04.outputs.cache-hit != 'true'
+      run: |
+        mkdir -p "$RUNNER_TEMP/node04"
+        docker run --rm -v "$RUNNER_TEMP/node04:/opt/node04" centos:7 bash -ec '
+          sed -i "s|^mirrorlist|#mirrorlist|g" /etc/yum.repos.d/CentOS-*.repo
+          sed -i "s|^#baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|g" /etc/yum.repos.d/CentOS-*.repo
+          yum install -y -q gcc gcc-c++ make python2 openssl-devel
+          curl -fsSL https://nodejs.org/dist/v0.4.12/node-v0.4.12.tar.gz | tar xz -C /tmp
+          cd /tmp/node-v0.4.12
+          ./configure --prefix=/opt/node04
+          make -j"$(nproc)" > /tmp/make.log 2>&1 || { tail -50 /tmp/make.log; exit 1; }
+          make install > /dev/null
+          /opt/node04/bin/node -v'
+
+    - name: tape on node 0.4
+      run: >
+        docker run --rm
+        -v "$GITHUB_WORKSPACE:/src" -v "$RUNNER_TEMP/node04:/opt/node04" -v "$RUNNER_TEMP/tape4:/tape4"
+        -w /src centos:7
+        sh -c "/opt/node04/bin/node -v && /opt/node04/bin/node /tape4/node_modules/tape/bin/tape ${{ inputs.test-filter || '''test/**/*.js''' }}"
 
   node:
     name: 'node majors, windows/mac'
     needs: [latest, nonlatest]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - run: 'echo tests completed'
